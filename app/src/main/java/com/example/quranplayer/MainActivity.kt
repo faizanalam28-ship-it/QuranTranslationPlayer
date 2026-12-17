@@ -17,7 +17,6 @@ import android.os.IBinder
 import android.os.Looper
 import android.provider.OpenableColumns
 import android.view.Gravity
-import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.ImageButton
@@ -34,6 +33,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.media3.common.Player
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -87,17 +87,28 @@ class MainActivity : AppCompatActivity() {
     private val colorDangerSoft = 0xFFFDECEC.toInt()
     private val colorDanger = 0xFFB42318.toInt()
 
+    private val playerListener = object : Player.Listener {
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            runOnUiThread {
+                syncDurationAndUi()
+                renderTracks()
+            }
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            runOnUiThread {
+                syncDurationAndUi()
+                renderTracks()
+            }
+        }
+    }
+
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             val svc = (binder as PlaybackService.LocalBinder).getService()
             service = svc
             bound = true
-            svc.setOnStateChangedListener {
-                runOnUiThread {
-                    syncDurationAndUi()
-                    renderTracks()
-                }
-            }
+            svc.player.addListener(playerListener)
             pendingPlay?.let { (track, pos) ->
                 pendingPlay = null
                 startPlaybackNow(track, pos)
@@ -107,6 +118,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            service?.player?.removeListener(playerListener)
             service = null
             bound = false
             updatePlayPauseLabel()
@@ -188,7 +200,6 @@ class MainActivity : AppCompatActivity() {
         scrollView.addView(rootContainer)
         setContentView(scrollView)
 
-        // Header Row
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -227,7 +238,6 @@ class MainActivity : AppCompatActivity() {
         headerRow.addView(importBtn)
         rootContainer.addView(headerRow)
 
-        // Now Playing Card
         val playerCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardDrawable(colorCard, colorBorder, dp(16).toFloat(), dp(1))
@@ -284,7 +294,6 @@ class MainActivity : AppCompatActivity() {
         }
         playerCard.addView(nowPlayingMeta)
 
-        // SeekBar
         seekBar = SeekBar(this).apply {
             max = 1000
             progress = 0
@@ -315,7 +324,6 @@ class MainActivity : AppCompatActivity() {
         }
         playerCard.addView(seekBar)
 
-        // Time Row
         val timeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(4), dp(2), dp(4), dp(14))
@@ -335,7 +343,6 @@ class MainActivity : AppCompatActivity() {
         timeRow.addView(durationText)
         playerCard.addView(timeRow)
 
-        // Transport Controls (-15s, Play/Pause, +15s)
         val controlsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -384,7 +391,6 @@ class MainActivity : AppCompatActivity() {
 
         rootContainer.addView(playerCard)
 
-        // Quick Actions Row (Resume Last + Listening History)
         val quickRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -421,7 +427,6 @@ class MainActivity : AppCompatActivity() {
         quickRow.addView(historyBtn)
         rootContainer.addView(quickRow)
 
-        // Library Header + Sort Toggle
         val libHeaderRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -611,7 +616,8 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Delete") { _, _ ->
                 if (activeFileName == track.fileName) {
-                    service?.stopPlayback()
+                    service?.player?.stop()
+                    service?.player?.clearMediaItems()
                     activeFileName = null
                     nowPlayingTitle.text = "No Surah selected"
                     nowPlayingMeta.text = "Select a Surah from your library"
@@ -656,7 +662,7 @@ class MainActivity : AppCompatActivity() {
     private fun startPlaybackNow(track: Track, position: Long) {
         val file = File(filesDir, "audio/${track.fileName}")
         if (!file.exists()) return
-        service?.setPlaybackSpeed(speeds[speedIndex])
+        service?.player?.setPlaybackSpeed(speeds[speedIndex])
         service?.play(file, track.name, position)
         syncDurationAndUi()
         updatePlayPauseLabel()
@@ -675,11 +681,11 @@ class MainActivity : AppCompatActivity() {
 
         val current = tracks.find { it.fileName == activeFileName }
         if (current != null) {
-            if (p != null && p.currentMediaItem != null && p.playbackState != androidx.media3.common.Player.STATE_IDLE) {
+            if (p != null && p.currentMediaItem != null && p.playbackState != Player.STATE_IDLE) {
                 current.lastPlayed = System.currentTimeMillis()
                 saveTracks()
-                service?.setPlaybackSpeed(speeds[speedIndex])
-                service?.resume()
+                p.setPlaybackSpeed(speeds[speedIndex])
+                p.playWhenReady = true
                 updatePlayPauseLabel()
                 renderTracks()
             } else {
@@ -729,7 +735,7 @@ class MainActivity : AppCompatActivity() {
         speedIndex = (speedIndex + 1) % speeds.size
         val chosen = speeds[speedIndex]
         speedBtn.text = String.format(Locale.US, "%.2gx", chosen)
-        service?.setPlaybackSpeed(chosen)
+        service?.player?.setPlaybackSpeed(chosen)
     }
 
     private fun currentTrackDuration(): Long {
@@ -746,7 +752,7 @@ class MainActivity : AppCompatActivity() {
     private fun currentTrackPosition(): Long {
         val p = service?.player
         val current = tracks.find { it.fileName == activeFileName }
-        return if (p != null && p.currentMediaItem != null && p.playbackState != androidx.media3.common.Player.STATE_IDLE) {
+        return if (p != null && p.currentMediaItem != null && p.playbackState != Player.STATE_IDLE) {
             p.currentPosition.coerceAtLeast(0L)
         } else {
             current?.position ?: 0L
@@ -809,7 +815,7 @@ class MainActivity : AppCompatActivity() {
         val name = activeFileName ?: return
         val current = tracks.find { it.fileName == name } ?: return
         val p = service?.player
-        if (p != null && p.currentMediaItem != null && p.playbackState != androidx.media3.common.Player.STATE_IDLE) {
+        if (p != null && p.currentMediaItem != null && p.playbackState != Player.STATE_IDLE) {
             current.position = p.currentPosition.coerceAtLeast(0L)
             if (p.duration > 0L) current.duration = p.duration
             if (p.isPlaying || forceTimestamp) {
@@ -937,6 +943,7 @@ class MainActivity : AppCompatActivity() {
         saveCurrentPosition(forceTimestamp = false)
         uiHandler.removeCallbacks(tickerLoop)
         if (bound) {
+            service?.player?.removeListener(playerListener)
             unbindService(connection)
             bound = false
         }
